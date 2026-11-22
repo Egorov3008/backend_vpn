@@ -67,7 +67,7 @@ class RenewKeyResponse(BaseModel):
 
 class RenewQuoteRequest(BaseModel):
     tariff_id: int
-    number_of_months: int = Field(1, ge=1, le=12)
+    number_of_months: int = Field(1, ge=1, le=6)
     promo_code: Optional[str] = Field(None, max_length=64)
 
 

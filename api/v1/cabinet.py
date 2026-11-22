@@ -72,7 +72,7 @@ PrincipalDependency = Callable[..., Awaitable[UserPrincipal]]
 
 class CabinetQuoteRequest(BaseModel):
     tariff_id: int
-    number_of_months: int = Field(1, ge=1, le=12)
+    number_of_months: int = Field(1, ge=1, le=6)
     operation: Literal["create_key", "renew_key"] = "create_key"
     email: Optional[str] = Field(None, description="Key to renew; required for operation=renew_key")
     promo_code: Optional[str] = Field(None, max_length=64, description="Промокод, если пользователь его ввёл")
