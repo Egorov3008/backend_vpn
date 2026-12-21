@@ -50,6 +50,32 @@ async def test_empty_target_rejected_without_touching_client():
 
 
 @pytest.mark.asyncio
+async def test_verify_fails_when_panel_accepted_but_did_not_apply():
+    """verify=True: панель ответила success, но набор не изменился — провал."""
+    xui = _xui_with_panel([7])  # get всегда возвращает [7]
+
+    ok = await xui.set_inbounds("a@b.c", [7, 11], verify=True)
+
+    assert ok is False
+    xui._standalone.attach.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_verify_succeeds_when_panel_applied_change():
+    xui = _xui_with_panel([7])
+    xui._standalone.get = AsyncMock(
+        side_effect=[
+            {"obj": {"inboundIds": [7]}},       # до attach
+            {"obj": {"inboundIds": [7, 11]}},   # после attach
+        ]
+    )
+
+    ok = await xui.set_inbounds("a@b.c", [7, 11], verify=True)
+
+    assert ok is True
+
+
+@pytest.mark.asyncio
 async def test_returns_false_when_client_missing():
     xui = _xui_with_panel([7])
     xui._standalone.get = AsyncMock(side_effect=Exception("not found"))

@@ -19,6 +19,19 @@ KEY_ACTIVE = "k.expiry_time > EXTRACT(EPOCH FROM NOW()) * 1000"
 KEY_IS_PAID = "(k.payment_id IS NOT NULL OR COALESCE(t.amount, k.amount, 0) > 0)"
 # Реальный Telegram-пользователь. Отрицательный tg_id — анонимный гость сайта (landing._pseudo_tg_id).
 REAL_USER = "u.tg_id > 0"
+# Тариф успешной оплаты: покупка — из payment_type (``create_key|<tariff_id>``),
+# продление (``renew_key|<email>``) — текущий тариф продлённого ключа.
+# Выражение ждёт алиас ``p`` (payments); используется и в финансовом отчёте.
+TARIFF_FROM_PAYMENT_TYPE = """
+CASE
+    WHEN SPLIT_PART(p.payment_type, '|', 1) = 'create_key'
+         AND SPLIT_PART(p.payment_type, '|', 2) ~ '^[0-9]+$'
+        THEN SPLIT_PART(p.payment_type, '|', 2)::int
+    WHEN SPLIT_PART(p.payment_type, '|', 1) = 'renew_key'
+        THEN (SELECT k.tariff_id FROM keys k
+              WHERE k.email = SPLIT_PART(p.payment_type, '|', 2) LIMIT 1)
+END
+"""
 
 
 class StatsSection(Protocol):
@@ -205,14 +218,7 @@ class TopTariffs:
             f"""
             WITH paid AS (
                 SELECT p.amount,
-                       CASE
-                           WHEN SPLIT_PART(p.payment_type, '|', 1) = 'create_key'
-                                AND SPLIT_PART(p.payment_type, '|', 2) ~ '^[0-9]+$'
-                               THEN SPLIT_PART(p.payment_type, '|', 2)::int
-                           WHEN SPLIT_PART(p.payment_type, '|', 1) = 'renew_key'
-                               THEN (SELECT k.tariff_id FROM keys k
-                                     WHERE k.email = SPLIT_PART(p.payment_type, '|', 2) LIMIT 1)
-                       END AS tariff_id
+                       {TARIFF_FROM_PAYMENT_TYPE} AS tariff_id
                 FROM payments p
                 WHERE p.status = 'succeeded' AND {PAID_AT} >= $1 AND {PAID_AT} < $2
             )

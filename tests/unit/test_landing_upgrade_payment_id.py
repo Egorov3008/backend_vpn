@@ -22,6 +22,7 @@ def _key():
 
 def _deps():
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=[{"id": 11}])
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=True)
     model_data = MagicMock()

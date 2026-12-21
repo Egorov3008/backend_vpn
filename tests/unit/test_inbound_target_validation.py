@@ -1,4 +1,5 @@
 """Валидация target и границ approve/revoke для утверждённых inbound'ов."""
+import asyncio
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
@@ -10,20 +11,34 @@ from services.core.panel.approved import (
     InvalidSyncTarget,
     LastApprovedInbound,
     NoApprovedInbounds,
+    reload_approved_inbounds,
 )
 
 
-def _cache(approved_ids):
-    cache = MagicMock()
-    cache.approved_inbounds.all = AsyncMock(
-        return_value=[
-            SimpleNamespace(inbound_id=i, sort_order=n)
+class _ApprovedStore:
+    """Минимальный in-memory namespace с API ``ModelCache.approved_inbounds``."""
+
+    def __init__(self, approved_ids=()):
+        self.items = {
+            f"approved_inbound_{i}": SimpleNamespace(inbound_id=i, sort_order=n)
             for n, i in enumerate(approved_ids)
-        ]
-    )
-    cache.approved_inbounds.clear = AsyncMock()
-    cache.approved_inbounds.set = AsyncMock()
-    return cache
+        }
+
+    async def all(self):
+        return list(self.items.values())
+
+    async def keys(self):
+        return list(self.items)
+
+    async def set(self, key, value, ttl=None):
+        self.items[key] = value
+
+    async def delete(self, key):
+        self.items.pop(key, None)
+
+
+def _cache(approved_ids):
+    return SimpleNamespace(approved_inbounds=_ApprovedStore(approved_ids))
 
 
 def _xui(panel_ids):
@@ -32,6 +47,13 @@ def _xui(panel_ids):
         return_value=[{"id": i, "remark": f"ib{i}", "protocol": "vless", "enable": True} for i in panel_ids]
     )
     return xui
+
+
+def _rows(approved_ids):
+    return [
+        SimpleNamespace(inbound_id=i, sort_order=n)
+        for n, i in enumerate(approved_ids)
+    ]
 
 
 def _repo(rows=(), remove_ok=True):
@@ -100,11 +122,50 @@ async def test_approve_rejects_inbound_absent_on_panel():
 
 @pytest.mark.asyncio
 async def test_approve_persists_and_reloads_cache():
-    service, cache = _service()
+    service, cache = _service(rows=_rows((11,)), approved_ids=())
     _, created = await service.approve(MagicMock(), cache, 11, admin_tg_id=7)
     assert created is True
     service.repo.add.assert_awaited_once()
-    cache.approved_inbounds.clear.assert_awaited_once()
+    assert [r.inbound_id for r in await cache.approved_inbounds.all()] == [11]
+
+
+@pytest.mark.asyncio
+async def test_reload_removes_revoked_without_exposing_empty_set():
+    """Перезагрузка не должна показывать читателям пустой набор: это отключило бы
+    создание ключей на время между очисткой и заполнением."""
+    class _SlowStore(_ApprovedStore):
+        async def set(self, key, value, ttl=None):
+            await asyncio.sleep(0)  # даём читателю заглянуть в хранилище
+            await super().set(key, value, ttl)
+
+    store = _SlowStore(approved_ids=(11, 13))
+    cache = SimpleNamespace(approved_inbounds=store)
+    repo = _repo(rows=_rows((11, 12)))
+    seen_empty = []
+    stop = asyncio.Event()
+
+    async def reader():
+        while not stop.is_set():
+            if not await store.all():
+                seen_empty.append(True)
+            await asyncio.sleep(0)
+
+    task = asyncio.create_task(reader())
+    try:
+        assert await reload_approved_inbounds(cache, repo, MagicMock()) == [11, 12]
+    finally:
+        stop.set()
+        await task
+
+    assert seen_empty == []
+    # Отозванный 13 исчез, 12 добавился.
+    assert sorted(r.inbound_id for r in await store.all()) == [11, 12]
+
+
+@pytest.mark.asyncio
+async def test_syncable_target_skips_approved_missing_on_panel():
+    service, cache = _service(approved_ids=(11, 77), panel_ids=(11, 12))
+    assert await service.syncable_target(cache) == [11]
 
 
 @pytest.mark.asyncio

@@ -1,17 +1,12 @@
 import pytest
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 from services.core.keys.utils.formtion import FormationKey
-
-APPROVED_ROWS = [SimpleNamespace(inbound_id=21, sort_order=0), SimpleNamespace(inbound_id=22, sort_order=1)]
-APPROVED_IDS = [21, 22]
 
 
 def _formation(cache_all_keys=()):
     cache = MagicMock()
     cache.keys.all = AsyncMock(return_value=list(cache_all_keys))
-    cache.approved_inbounds.all = AsyncMock(return_value=list(APPROVED_ROWS))
     connected_data = MagicMock()
     connected_data.data = AsyncMock(return_value={
         "subscription_url": "https://sub.example",
@@ -24,11 +19,14 @@ def _formation(cache_all_keys=()):
 
 
 @pytest.mark.asyncio
-async def test_subscription_key_gets_paid_inbounds():
+async def test_subscription_key_gets_panel_filtered_inbounds():
+    """Платный ключ берёт набор из FormConnectionData: approved, отфильтрованный
+    по фактическим inbound'ам панели (удалённый из панели inbound отсеян)."""
     f, _, expiry = _formation()
     paid_tariff = MagicMock(id=5, amount=100.0, period=30, limit_ip=3)
     key = await f.form_new_key(tg_id=1, tariff=paid_tariff, server_id=1, number_of_months=1)
-    assert key.inbound_ids == APPROVED_IDS
+    assert key.inbound_ids == [11, 12]
+    assert key.inbound_id == 11
     expiry.key_duration_new_key.assert_called_once_with(30, 1)
 
 
@@ -63,9 +61,9 @@ async def test_landing_tariff_period_preserved():
 
 
 @pytest.mark.asyncio
-async def test_free_non_trial_key_keeps_server_inbounds():
+async def test_free_key_uses_server_inbounds():
+    """Набор не зависит от тарифа: он приходит из FormConnectionData."""
     f, _, _ = _formation()
     free_tariff = MagicMock(id=2, amount=0.0, period=1, limit_ip=1)
     key = await f.form_new_key(tg_id=1, tariff=free_tariff, server_id=1, number_of_months=1)
-    # Free non-subscription keys keep the server's offered inbounds (old behavior).
     assert key.inbound_ids == [11, 12]

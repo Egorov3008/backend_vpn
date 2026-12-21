@@ -1,15 +1,11 @@
 """Формирование ключа не должно проходить с пустым набором inbound'ов."""
-from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
-
-import pytest
 
 from services.core.keys.utils.formtion import FormationKey
 
 
-def _deps(approved_rows, server_inbound_ids=None):
+def _deps(server_inbound_ids=None):
     cache = MagicMock()
-    cache.approved_inbounds.all = AsyncMock(return_value=list(approved_rows))
     cache.keys.all = AsyncMock(return_value=[])
 
     connected_data = MagicMock()
@@ -34,20 +30,27 @@ def _tariff(amount: float) -> MagicMock:
     )
 
 
-@pytest.mark.asyncio
-async def test_paid_tariff_without_approved_inbounds_returns_none():
-    formation, _ = _deps(approved_rows=[])
+async def test_without_inbound_ids_returns_none():
+    """FormConnectionData не нашёл ни одного inbound'а — ключ не создаём."""
+    formation, _ = _deps()
 
     key = await formation.form_new_key(tg_id=1, tariff=_tariff(199.0), server_id=1)
 
     assert key is None
 
 
-@pytest.mark.asyncio
-async def test_non_subscription_without_server_inbounds_returns_none():
-    formation, _ = _deps(approved_rows=[SimpleNamespace(inbound_id=11, sort_order=0)])
+async def test_uses_panel_filtered_list_not_raw_approved_set():
+    """В ключ идёт набор, уже отфильтрованный по панели, а не сырой approved.
 
-    # amount=0 и id != trial -> не подписка, набор берётся из server_data
-    key = await formation.form_new_key(tg_id=1, tariff=_tariff(0.0), server_id=1)
+    Approved inbound, которого больше нет в панели, не должен попасть в ключ:
+    add_client на нём провалится.
+    """
+    formation, _ = _deps(server_inbound_ids=[11])
 
-    assert key is None
+    key = await formation.form_new_key(tg_id=1, tariff=_tariff(199.0), server_id=1)
+
+    assert key is not None
+    assert key.inbound_ids == [11]
+    assert key.inbound_id == 11
+
+

@@ -38,6 +38,10 @@ services:
     container_name: backend
     restart: unless-stopped
     env_file: .env
+    environment:
+      - HTTPS_PROXY=http://172.18.0.1:18080
+      - HTTP_PROXY=http://172.18.0.1:18080
+      - NO_PROXY=localhost,127.0.0.1,postgres,backend,172.18.0.0/16,172.19.0.0/16,tds-pro.space,178.236.240.33
     expose:
       - "8000"
     volumes:
@@ -45,6 +49,8 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+    sysctls:
+      - net.ipv6.conf.all.disable_ipv6=1
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 10s

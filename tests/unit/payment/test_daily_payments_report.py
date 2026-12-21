@@ -71,6 +71,9 @@ def _settings(**overrides):
         "daily_payments_report_tz": "Europe/Moscow",
         "bot_token": "token",
         "support_chat_url": "",
+        # Иначе MagicMock сделает джобу финансовой синхронизации «включённой»
+        # и create_scheduler упадёт на ZoneInfo(MagicMock).
+        "finance_sync_enabled": False,
         **overrides,
     }
     return MagicMock(**base)

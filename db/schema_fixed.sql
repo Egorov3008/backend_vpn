@@ -84,7 +84,8 @@ DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'users' AND column_name = 'referral_id'
+        WHERE table_schema = current_schema()
+          AND table_name = 'users' AND column_name = 'referral_id'
     ) THEN
         ALTER TABLE users ADD COLUMN referral_id BIGINT;
     END IF;
@@ -128,7 +129,8 @@ DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'payments' AND column_name = 'referral_discount'
+        WHERE table_schema = current_schema()
+          AND table_name = 'payments' AND column_name = 'referral_discount'
     ) THEN
         UPDATE payments SET referral_discount = 0.0 WHERE referral_discount IS NULL;
         ALTER TABLE payments ALTER COLUMN referral_discount SET NOT NULL;
@@ -261,7 +263,8 @@ DO $$
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'api_clients' AND column_name = 'allowed_domain'
+        WHERE table_schema = current_schema()
+          AND table_name = 'api_clients' AND column_name = 'allowed_domain'
     ) THEN
         ALTER TABLE api_clients ADD COLUMN allowed_domain TEXT;
     END IF;
@@ -380,7 +383,8 @@ DO $$
 BEGIN
     IF EXISTS (
         SELECT 1 FROM information_schema.columns
-        WHERE table_name = 'stocks' AND column_name = 'valid_until'
+        WHERE table_schema = current_schema()
+          AND table_name = 'stocks' AND column_name = 'valid_until'
     ) THEN
         CREATE INDEX IF NOT EXISTS idx_stocks_active ON stocks(is_active, valid_until);
     END IF;
@@ -407,6 +411,44 @@ CREATE TABLE IF NOT EXISTS approved_inbounds
 
 CREATE INDEX IF NOT EXISTS idx_approved_inbounds_order
     ON approved_inbounds (sort_order, inbound_id);
+
+-- ============================================================================
+-- 10b. Финансы ЮKassa — комиссия, зачисление и возвраты
+-- ============================================================================
+-- См. миграцию db/migrations/20261112_payment_financials.sql.
+-- Заполняется синхронизацией services/finance/sync.py (GET /v3/payments, /v3/refunds).
+CREATE TABLE IF NOT EXISTS payment_financials
+(
+    payment_id       TEXT         PRIMARY KEY,
+    income_amount    NUMERIC(12, 2),
+    fee              NUMERIC(12, 2),
+    refunded_amount  NUMERIC(12, 2) NOT NULL DEFAULT 0,
+    payment_method   TEXT,
+    captured_at      TIMESTAMPTZ,
+    synced_at        TIMESTAMPTZ  NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS refunds
+(
+    id                  TEXT           PRIMARY KEY,
+    payment_id          TEXT           NOT NULL,
+    status              TEXT           NOT NULL,
+    amount              NUMERIC(12, 2) NOT NULL,
+    created_at          TIMESTAMPTZ    NOT NULL,
+    cancellation_reason TEXT,
+    synced_at           TIMESTAMPTZ    NOT NULL DEFAULT NOW()
+);
+
+CREATE INDEX IF NOT EXISTS idx_refunds_payment_id ON refunds (payment_id);
+CREATE INDEX IF NOT EXISTS idx_refunds_succeeded_created
+    ON refunds (created_at) WHERE status = 'succeeded';
+CREATE INDEX IF NOT EXISTS idx_refunds_pending_synced
+    ON refunds (synced_at, created_at) WHERE status = 'pending';
+
+CREATE INDEX IF NOT EXISTS idx_payments_paid_at
+    ON payments ((COALESCE(succeeded_at, created_at))) WHERE status = 'succeeded';
+CREATE INDEX IF NOT EXISTS idx_payments_paid_at_tg
+    ON payments ((COALESCE(succeeded_at, created_at)), tg_id) WHERE status = 'succeeded';
 
 -- ============================================================================
 -- 11. Self-healing: убрать ВСЕ внешние ключи (single-panel / loose schema mode)

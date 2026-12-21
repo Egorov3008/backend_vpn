@@ -152,6 +152,59 @@ class Fakes:
         resp.raise_for_status()
         return resp.json()
 
+    def add_payment_financials(
+        self,
+        payment_id: str,
+        *,
+        income_amount: Optional[float] = None,
+        refunded_amount: Optional[float] = None,
+        payment_method: Optional[str] = None,
+    ) -> dict:
+        """Финансовые поля платежа, как их отдаёт ЮKassa (income_amount, refunded_amount, payment_method)."""
+        body = {
+            k: v
+            for k, v in {
+                "income_amount": income_amount,
+                "refunded_amount": refunded_amount,
+                "payment_method": payment_method,
+            }.items()
+            if v is not None
+        }
+        resp = self._http.post(f"/_ctl/yk/{payment_id}/financials", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def add_refund(
+        self,
+        payment_id: str,
+        amount: float,
+        *,
+        status: str = "succeeded",
+        created_at: Optional[str] = None,
+        cancellation_reason: Optional[str] = None,
+    ) -> dict:
+        """Возврат по платежу в заглушке ЮKassa (GET /v3/refunds)."""
+        body: dict = {"payment_id": payment_id, "amount": amount, "status": status}
+        if created_at:
+            body["created_at"] = created_at
+        if cancellation_reason:
+            body["cancellation_reason"] = cancellation_reason
+        resp = self._http.post("/_ctl/yk/refunds", json=body)
+        resp.raise_for_status()
+        return resp.json()
+
+    def set_refund_status(self, refund_id: str, status: str) -> dict:
+        """Сменить статус возврата в заглушке (pending → succeeded и т. п.)."""
+        resp = self._http.post(f"/_ctl/yk/refunds/{refund_id}/status", json={"status": status})
+        resp.raise_for_status()
+        return resp.json()
+
+    def add_foreign_payment(self, **fields) -> dict:
+        """Платёж магазина, которого нет в локальной payments (проверка фильтра синхронизации)."""
+        resp = self._http.post("/_ctl/yk/payments", json=fields)
+        resp.raise_for_status()
+        return resp.json()
+
     def add_panel_client(self, email: str, client_id: str, expiry_time: int, inbound_ids: list[int]) -> None:
         resp = self._http.post(
             "/panel/api/clients/add",
@@ -233,7 +286,6 @@ def _configure_backend(monkeypatch, fakes_url: str) -> None:
     from app import factories, rate_limit
     from client import _xui_circuit_breaker
     from config import settings
-    from services.core.keys.utils import inbounds
     from services.core.tariff import data as tariff_data
 
     for attr, value in {
@@ -248,7 +300,6 @@ def _configure_backend(monkeypatch, fakes_url: str) -> None:
     }.items():
         monkeypatch.setattr(settings, attr, value)
 
-    monkeypatch.setattr(inbounds, "_TRIAL_TARIFF_ID", TRIAL_TARIFF_ID)
     # form_data фильтрует панель по утверждённому набору из кеша; на стенде
     # таблица approved_inbounds сидируется в _seed ниже.
     monkeypatch.setattr(tariff_data, "AVAILABLE_RATES_LIST", list(PAID_TARIFF_IDS))

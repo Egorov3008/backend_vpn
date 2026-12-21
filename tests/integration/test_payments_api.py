@@ -9,7 +9,15 @@ import time
 import pytest
 
 from tests.integration.conftest import FAMILY_TARIFF_ID, PAID_INBOUNDS, STANDARD_TARIFF_ID
-from tests.integration.helpers import db_key, db_keys_of, db_payment, db_user, issue_trial, register_user
+from tests.integration.helpers import (
+    db_key,
+    db_keys_of,
+    db_payment,
+    db_user,
+    issue_trial,
+    register_user,
+    set_approved_inbounds,
+)
 
 DAY_MS = 24 * 3600 * 1000
 
@@ -131,6 +139,34 @@ async def test_webhook_without_confirmed_payment_issues_nothing(backend):
 
     assert resp.status_code == 409
     assert await db_keys_of(backend, 2004) == []
+    assert (await db_payment(backend, invoice["payment_id"]))["status"] == "pending"
+
+
+async def test_paid_without_approved_inbounds_keeps_payment_pending(backend):
+    """Пустой утверждённый набор: ключа нет, платёж остаётся pending для retry."""
+    await register_user(backend, 2030)
+    invoice = await _invoice(backend, 2030)
+    await set_approved_inbounds(backend)
+
+    backend.fakes.set_payment_status(invoice["payment_id"], "succeeded")
+    # ASGITransport по умолчанию пробрасывает необработанное исключение в тест;
+    # в реальном процессе вебхук получает 500, и ЮKassa повторяет запрос.
+    import httpx
+
+    transport = httpx.ASGITransport(app=backend.app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.post(
+            "/api/v1/payments/webhook",
+            json={
+                "type": "notification",
+                "event": "payment.succeeded",
+                "object": {"id": invoice["payment_id"]},
+            },
+        )
+
+    assert resp.status_code == 500, resp.text
+    assert await db_keys_of(backend, 2030) == []
+    assert backend.fakes.state()["clients"] == {}
     assert (await db_payment(backend, invoice["payment_id"]))["status"] == "pending"
 
 

@@ -7,7 +7,6 @@ from models import Tariff, Key
 from services.cache.service import CacheService
 from services.core.connect_module.repositories.form_data import FormConnectionData
 from services.core.keys.utils.calculator import ExpiryCalculator
-from services.core.keys.utils.inbounds import approved_inbound_ids, is_subscription
 
 
 class FormationKey:
@@ -65,12 +64,12 @@ class FormationKey:
 
         subscription_url = f"{server_data.get('subscription_url')}/{email}"
 
-        subscription = is_subscription(tariff)
-        inbound_ids = (
-            await approved_inbound_ids(self.cache)
-            if subscription
-            else server_data.get("inbound_ids", [])
-        )
+        # Набор для всех тарифов приходит из FormConnectionData: утверждённый
+        # список, пересечённый с фактическими inbound'ами панели, а если панель
+        # недоступна — утверждённый список из БД. Пока панель отвечает,
+        # утверждённый inbound, удалённый из неё, сюда не попадает: иначе
+        # add_client отклонил бы такой ключ.
+        inbound_ids = server_data.get("inbound_ids", [])
         # Пустой набор — не создаём ключ с inbound_id=0: панель всё равно
         # отклонит add_client. Основная защита — проверка в
         # FormConnectionData.data(); это подстраховка для иного источника
@@ -80,7 +79,6 @@ class FormationKey:
                 "Нет inbound'ов для создания ключа",
                 tg_id=tg_id,
                 tariff_id=tariff.id,
-                subscription=subscription,
             )
             return None
         primary_inbound_id = inbound_ids[0]

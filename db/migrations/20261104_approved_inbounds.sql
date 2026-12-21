@@ -10,6 +10,17 @@
 --   docker exec -i <postgres-container> psql -U <DB_USER> -d <DB_NAME> -v ON_ERROR_STOP=1 \
 --     < db/migrations/20261104_approved_inbounds.sql
 --
+-- Порядок выката: миграция → деплой нового кода → approve до переключения
+-- трафика. Эндпоинт approve есть только в новом коде, поэтому на рабочей БД
+-- набор можно засеять сразу в этой же миграции (раскомментировать и подставить
+-- реальные id):
+--   INSERT INTO approved_inbounds (inbound_id, sort_order)
+--   VALUES (2, 0), (3, 1), (4, 2)
+--   ON CONFLICT (inbound_id) DO NOTHING;
+-- Иначе между деплоем и первым approve создание ключей недоступно: платежи
+-- остаются pending (спасает scripts/sweep_pending_payments.py), триал/лендинг
+-- отвечают ошибкой.
+--
 -- Безопасна к повторному запуску: только создаёт новую таблицу и индекс.
 
 BEGIN;

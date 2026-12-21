@@ -141,6 +141,64 @@ async def test_approve_without_sync_only_persists(backend):
     assert body["created"] is False
 
 
+async def test_approve_with_sync_on_empty_keys_is_success(backend):
+    """Свежая БД: синхронизировать нечего — одобрение всё равно успешно."""
+    backend.fakes.set_panel_inbounds(11, 12, 13)
+
+    resp = await backend.client.post(
+        "/api/v1/admin/inbounds/13/approve", json={"sync": True}, headers=_admin_headers()
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["job_id"] is None
+    assert 13 in await db_approved_ids(backend)
+
+
+async def test_approve_with_sync_skips_approved_inbound_missing_on_panel(backend):
+    """Утверждённый inbound, удалённый из панели, не должен попасть в синк.
+
+    Иначе set_inbounds отвергнет его, и провалится обновление каждого клиента.
+    """
+    backend.fakes.set_panel_inbounds(11, 13)
+    email = (await _seed_keys(backend, 1))[0]
+
+    resp = await backend.client.post(
+        "/api/v1/admin/inbounds/13/approve", json={"sync": True}, headers=_admin_headers()
+    )
+
+    assert resp.status_code == 202, resp.text
+    status = await _wait(backend, resp.json()["job_id"])
+    assert status["status"] == "done", status
+    assert status["failed"] == 0
+    # 12 утверждён, но из панели удалён: в набор клиента он не идёт.
+    assert await panel_inbound_ids(backend, email) == [11, 13]
+
+
+async def test_approve_panel_failure_after_save_is_502(backend, monkeypatch):
+    """Панель упала между проверкой inbound'а и синхронизацией: одобрение
+    сохранено, к клиентам не применено — честный 502, повторный sync позже."""
+    from services.core.panel.approved import ApprovedInboundsService, PanelUnavailable
+
+    backend.fakes.set_panel_inbounds(11, 12, 13)
+    await _seed_keys(backend, 1)
+    answers = iter([{11, 12, 13}, PanelUnavailable("panel is down")])
+
+    async def flaky_panel_ids(self):
+        answer = next(answers)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    monkeypatch.setattr(ApprovedInboundsService, "_panel_ids", flaky_panel_ids)
+
+    resp = await backend.client.post(
+        "/api/v1/admin/inbounds/13/approve", json={"sync": True}, headers=_admin_headers()
+    )
+
+    assert resp.status_code == 502, resp.text
+    assert 13 in await db_approved_ids(backend)
+
+
 async def test_approve_inbound_absent_on_panel_is_404(backend):
     resp = await backend.client.post(
         "/api/v1/admin/inbounds/99/approve", json={"sync": False}, headers=_admin_headers()
@@ -177,6 +235,41 @@ async def test_approve_while_job_running_returns_409_but_persists(backend, monke
     assert resp.json()["detail"]["job_id"] == first.json()["job_id"]
     # Одобрение уже сохранено, несмотря на 409.
     assert 13 in await db_approved_ids(backend)
+
+    release.set()
+    assert (await _wait(backend, first.json()["job_id"]))["status"] == "done"
+
+
+async def test_revoke_while_job_running_and_panel_down_is_409(backend, monkeypatch):
+    """409 «синхронизация уже идёт» не должен зависеть от доступности панели."""
+    from services.core.panel import sync_jobs
+
+    backend.fakes.set_panel_inbounds(11, 12)
+    await _seed_keys(backend, 1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_sync(xui, email, target, *, verify=True):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(sync_jobs, "sync_one_client", slow_sync)
+
+    first = await backend.client.post(
+        "/api/v1/admin/inbound-sync", json={}, headers=_admin_headers()
+    )
+    assert first.status_code == 202, first.text
+    await asyncio.wait_for(started.wait(), timeout=5)
+
+    backend.fakes.fail_panel("inbounds/list")
+
+    resp = await backend.client.delete(
+        "/api/v1/admin/inbounds/12", headers=_admin_headers()
+    )
+    assert resp.status_code == 409, resp.text
+    assert resp.json()["detail"]["job_id"] == first.json()["job_id"]
+    # Отзыв уже сохранён, несмотря на 409.
+    assert await db_approved_ids(backend) == [11]
 
     release.set()
     assert (await _wait(backend, first.json()["job_id"]))["status"] == "done"
@@ -346,6 +439,64 @@ async def test_revoke_last_inbound_is_409(backend):
     assert await db_approved_ids(backend) == [11]
 
 
+async def test_revoke_with_sync_on_empty_keys_is_success(backend):
+    """Свежая БД: отзыв сохраняется, синка нет и ошибки нет."""
+    await set_approved_inbounds(backend, 11, 12)
+
+    resp = await backend.client.delete(
+        "/api/v1/admin/inbounds/12", headers=_admin_headers()
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["job_id"] is None
+    assert await db_approved_ids(backend) == [11]
+
+
+async def test_revoke_with_sync_on_empty_keys_does_not_need_panel(backend):
+    """Синхронизировать нечего — недоступная панель не делает отзыв ошибкой."""
+    await set_approved_inbounds(backend, 11, 12)
+    backend.fakes.fail_panel("inbounds/list")
+
+    resp = await backend.client.delete(
+        "/api/v1/admin/inbounds/12", headers=_admin_headers()
+    )
+
+    assert resp.status_code == 200, resp.text
+    assert resp.json()["job_id"] is None
+    assert await db_approved_ids(backend) == [11]
+
+
+async def test_revoke_with_sync_when_no_approved_inbound_is_on_panel_is_422(backend):
+    """Отзыв сохранён, но применять нечего: в панели нет оставшихся approved."""
+    await _seed_keys(backend, 1)
+    await set_approved_inbounds(backend, 12, 13)
+    backend.fakes.set_panel_inbounds()
+
+    resp = await backend.client.delete(
+        "/api/v1/admin/inbounds/13", headers=_admin_headers()
+    )
+
+    assert resp.status_code == 422, resp.text
+    assert await db_approved_ids(backend) == [12]
+
+
+async def test_parallel_revokes_never_empty_the_set(backend):
+    """Конкурентные отзывы не должны опустошить набор (он отключает выдачу ключей)."""
+    from database.service import DataService
+
+    await set_approved_inbounds(backend, 11, 12, 13)
+    repo = DataService().approved_inbounds
+
+    results = await asyncio.gather(
+        repo.remove_if_not_last(backend.pool, 11),
+        repo.remove_if_not_last(backend.pool, 12),
+        repo.remove_if_not_last(backend.pool, 13),
+    )
+
+    assert sum(results) == 2
+    assert await repo.count(backend.pool) == 1
+
+
 async def test_revoke_unknown_inbound_is_404(backend):
     resp = await backend.client.delete(
         "/api/v1/admin/inbounds/13", headers=_admin_headers()
@@ -374,6 +525,23 @@ async def test_revoke_with_sync_detaches_inbound(backend):
 
     status = await _wait(backend, resp.json()["job_id"])
     assert status["status"] == "done", status
+    assert await panel_inbound_ids(backend, email) == [11]
+
+
+async def test_revoke_with_sync_skips_approved_inbound_missing_on_panel(backend):
+    """Оставшийся утверждённый inbound, удалённый из панели, не срывает синк."""
+    backend.fakes.set_panel_inbounds(11)
+    email = (await _seed_keys(backend, 1))[0]
+    await set_approved_inbounds(backend, 11, 13)
+
+    resp = await backend.client.delete(
+        "/api/v1/admin/inbounds/13", headers=_admin_headers()
+    )
+
+    assert resp.status_code == 202, resp.text
+    status = await _wait(backend, resp.json()["job_id"])
+    assert status["status"] == "done", status
+    assert status["failed"] == 0
     assert await panel_inbound_ids(backend, email) == [11]
 
 

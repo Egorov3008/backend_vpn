@@ -429,6 +429,37 @@ class SyncScheduler:
             recipients=len(recipients),
         )
 
+    async def run_finance_sync(self) -> None:
+        """Догоняет финансовые поля ЮKassa за окно ``now - lookback .. now``.
+
+        Идемпотентно: повторный проход обновляет известные строки и подхватывает
+        запоздавшие вебхуки. Ошибка логируется и не роняет планировщик.
+        """
+        from config import settings
+        from services.finance.sync import FinanceSourceError, FinanceSyncService
+
+        if not settings.finance_sync_enabled:
+            return
+
+        tz = ZoneInfo(settings.finance_sync_tz)
+        end = datetime.now(tz)
+        start = end - timedelta(days=settings.finance_sync_lookback_days)
+        service = FinanceSyncService(self._pool)
+        if not getattr(service.source, "configured", True):
+            logger.warning("Финансовая синхронизация пропущена: не заданы YOOKASSA_SHOP_ID/YOOKASSA_SECRET_KEY")
+            return
+        try:
+            result = await service.run(start, end)
+        except FinanceSourceError as e:
+            logger.error("Финансовая синхронизация: ЮKassa недоступна", error=str(e))
+            return
+        except Exception as e:
+            logger.error("Финансовая синхронизация: ошибка", error=str(e), exc_info=True)
+            return
+        if any(section.get("truncated") for section in result.values()):
+            logger.warning("Финансовая синхронизация: достигнут лимит страниц, данные неполные")
+        logger.info("Финансовая синхронизация завершена", **result)
+
 
 def create_scheduler(
     service_data: ServiceDataModel,
@@ -493,6 +524,21 @@ def create_scheduler(
             sync_scheduler.run_daily_payments_report,
             CronTrigger(hour=settings.daily_payments_report_hour, minute=0, timezone=report_tz),
             id="daily_payments_report",
+            replace_existing=True,
+            misfire_grace_time=3600,
+            coalesce=True,
+        )
+
+    # Синхронизация комиссии, зачислений и возвратов из ЮKassa (по умолчанию 04:30 МСК).
+    # Без кредов ЮKassa джоба бессмысленна: run_finance_sync всё равно
+    # пропустит проход, поэтому не регистрируем её вовсе (иначе — warning
+    # каждую ночь в деплое без платежей).
+    if settings.finance_sync_enabled and settings.yookassa_shop_id and settings.yookassa_secret_key:
+        finance_tz = ZoneInfo(settings.finance_sync_tz)
+        scheduler.add_job(
+            sync_scheduler.run_finance_sync,
+            CronTrigger(hour=settings.finance_sync_hour, minute=30, timezone=finance_tz),
+            id="finance_sync",
             replace_existing=True,
             misfire_grace_time=3600,
             coalesce=True,

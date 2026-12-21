@@ -187,6 +187,7 @@ class Stack:
             SUPPORT_CHAT_URL="https://t.me/e2e_support",
             MINIAPP_URL=c.miniapp_url,
             DAILY_PAYMENTS_REPORT_ENABLED="false",
+            FINANCE_SYNC_ENABLED="false",
             LOG_LEVEL="INFO",
             E2E_FAKES_URL=c.fakes_url,
             E2E_BACKEND_PORT=str(c.backend_port),

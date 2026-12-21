@@ -18,7 +18,7 @@ if TYPE_CHECKING:  # избегаем цикла client -> services.cache -> loa
     from client import XUISession
 
 # Один лок на процесс: периодический reload кеша и мутации approve/revoke не
-# должны перемешиваться (reload делает clear + заполнение).
+# должны перемешиваться (reload пишет новые строки и удаляет устаревшие).
 _approved_reload_lock = asyncio.Lock()
 
 
@@ -58,18 +58,25 @@ async def reload_approved_inbounds(
     repo: ApprovedInboundRepository,
     pool,
 ) -> List[int]:
-    """Атомарно перечитать утверждённый набор из БД в кеш.
+    """Перечитать утверждённый набор из БД в кеш.
 
-    ``clear`` обязателен: LoadingService не чистит namespace'ы, поэтому без него
+    Пишем новые строки и только потом удаляем устаревшие. Обратный порядок
+    (``clear`` + заполнение) оставлял бы окно, в котором читатель без лока
+    (``approved_inbound_ids`` на горячем пути) увидел бы пустой набор — и
+    создание ключа упало бы, хотя ничего не отозвано. Устаревшие строки всё
+    равно удаляются: LoadingService namespace'ы не чистит, и без этого
     отозванные inbound'ы жили бы в кеше до рестарта.
     """
     async with _approved_reload_lock:
         rows = await repo.list_ordered(pool)
-        await cache.approved_inbounds.clear()
-        for row in rows:
-            await cache.approved_inbounds.set(
-                CacheKeyManager.approved_inbound(row.inbound_id), row
-            )
+        wanted = {
+            CacheKeyManager.approved_inbound(row.inbound_id): row for row in rows
+        }
+        for key, row in wanted.items():
+            await cache.approved_inbounds.set(key, row)
+        for key in await cache.approved_inbounds.keys():
+            if key not in wanted:
+                await cache.approved_inbounds.delete(key)
         return [int(row.inbound_id) for row in rows]
 
 
@@ -165,6 +172,10 @@ class ApprovedInboundsService:
         if existing is None:
             return False
         if not await self.repo.remove_if_not_last(pool, inbound_id):
+            # Между get и remove строку мог удалить параллельный отзыв.
+            # Тогда это не «последний inbound» (404), а уже выполненный отзыв.
+            if await self.repo.get(pool, inbound_id=inbound_id) is None:
+                return False
             raise LastApprovedInbound(str(inbound_id))
         await reload_approved_inbounds(cache, self.repo, pool)
         return True
@@ -198,6 +209,29 @@ class ApprovedInboundsService:
             raise InvalidSyncTarget(
                 "Inbound is not present on panel",
                 invalid_inbound_ids=missing,
+                approved_inbound_ids=approved,
+            )
+        return target
+
+    async def syncable_target(self, cache: CacheService) -> List[int]:
+        """Утверждённый набор, оставленный только по фактическим inbound'ам панели.
+
+        Для синхронизации после approve/revoke: утверждённый inbound, удалённый
+        из панели, попал бы в target, панель отвергла бы его, и провалилась бы
+        синхронизация каждого клиента. Такой id остаётся утверждённым (виден в
+        ``missing_approved_ids`` у ``GET /admin/inbounds``), пока админ его не
+        отзовёт. Явный ``POST /admin/inbound-sync`` по-прежнему строг — там
+        target выбирает админ, и 422 уместен.
+        """
+        approved = await approved_inbound_ids(cache)
+        if not approved:
+            raise NoApprovedInbounds("No approved inbounds")
+        panel_ids = await self._panel_ids()
+        target = [i for i in approved if i in panel_ids]
+        if not target:
+            raise InvalidSyncTarget(
+                "No approved inbound is present on panel",
+                invalid_inbound_ids=approved,
                 approved_inbound_ids=approved,
             )
         return target
