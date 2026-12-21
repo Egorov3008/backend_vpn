@@ -60,7 +60,8 @@ class AdminInboundSyncRequest(BaseModel):
 class AdminInboundSyncPreviewResponse(BaseModel):
     target_inbound_ids: List[int]
     approved_inbound_ids: List[int]
-    added_inbound_ids: List[int]
+    # Target всегда подмножество approved, поэтому «добавить» нечего —
+    # показываем только то, что будет отсоединено.
     removed_inbound_ids: List[int]
     total_clients: int
 

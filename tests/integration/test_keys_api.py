@@ -48,6 +48,20 @@ async def test_trial_without_approved_inbounds_writes_nothing(backend):
     assert (await db_user(backend, 1015))["trial"] == 0
 
 
+async def test_trial_fails_cleanly_when_approved_inbounds_are_not_on_panel(backend):
+    """Утверждённый inbound удалён из панели: ключ не создаётся, клиент не пишется."""
+    await register_user(backend, 1016)
+    backend.fakes.set_panel_inbounds()
+    await set_approved_inbounds(backend, 77)
+
+    resp = await backend.client.post("/api/v1/keys/trial", params={"tg_id": 1016})
+
+    assert resp.status_code == 500
+    assert await db_keys_of(backend, 1016) == []
+    assert backend.fakes.state()["clients"] == {}
+    assert (await db_user(backend, 1016))["trial"] == 0
+
+
 async def test_second_trial_is_refused(backend):
     await issue_trial(backend, 1002)
 

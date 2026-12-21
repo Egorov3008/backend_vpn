@@ -32,8 +32,8 @@ class LoadingService(LoaderFactory):
     async def loading(self):
         """Загрузить все данные в кеш с единообразными ключами"""
         # Утверждённый набор inbound'ов: источник истины — таблица
-        # approved_inbounds. reload сам очищает namespace, чтобы отозванные
-        # inbound'ы не оставались в кеше.
+        # approved_inbounds. reload пишет актуальные строки и удаляет
+        # устаревшие, поэтому отозванные inbound'ы не остаются в кеше.
         # Импорт локальный: panel.approved тянет модули, которые сами зависят от
         # services.cache (иначе получился бы цикл на уровне пакета).
         # Сбой не роняет загрузку остального кеша: approved_inbound_ids(cache)

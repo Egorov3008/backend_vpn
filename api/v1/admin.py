@@ -1,5 +1,6 @@
 import time
-from typing import List, Optional
+from datetime import date
+from typing import List, Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Response
 
@@ -8,8 +9,10 @@ import asyncpg
 from app.auth import verify_admin_or_bot, verify_admin_actor, AdminPrincipal
 from services.admin_stats import InvalidPeriod, MonthPeriod, MonthStatsService
 from services.behavior import BehaviorReportService, BehaviorWindow, InvalidWindow
+from services.finance import FinancePeriod, FinanceReportService, InvalidFinancePeriod
 from services.user_events import EventCatalog, UserEventRepository
 from app.schemas.behavior import AdminBehaviorResponse, AdminUserEvent
+from app.schemas.finance import AdminFinanceResponse
 from services.admin_filters import KeyStatus, filter_keys, filter_payments, filter_users
 from app.dependencies import get_service_data, get_pool, get_cache
 from app.factories import build_key_services, bulk_renewal_jobs
@@ -150,6 +153,27 @@ async def get_behavior(
     report = await BehaviorReportService(pool).get(window)
     report["event_titles"] = EventCatalog().titles()
     return report
+
+
+@router.get("/finance", response_model=AdminFinanceResponse)
+async def get_finance(
+    date_from: date = Query(..., alias="from", description="Первый день периода включительно, ГГГГ-ММ-ДД"),
+    date_to: date = Query(..., alias="to", description="Последний день периода включительно, ГГГГ-ММ-ДД"),
+    tz: str = Query("Europe/Moscow", max_length=64, description="IANA-часовой пояс границ суток"),
+    granularity: Literal["day", "week", "month"] = Query("day", description="Шаг ряда"),
+    pool: asyncpg.Pool = Depends(get_pool),
+):
+    """Финансовая статистика за произвольный период: выручка, возвраты, комиссия ЮKassa,
+    чистое зачисление и разбивки; сравнение с предыдущим отрезком той же длины.
+
+    Комиссия и чистое зачисление берутся из payment_financials, которую заполняет
+    фоновая синхронизация с ЮKassa (services/finance/sync.py); пока данных нет — None.
+    """
+    try:
+        period = FinancePeriod.build(date_from, date_to, tz, granularity)
+    except InvalidFinancePeriod as e:
+        raise HTTPException(status_code=422, detail=str(e))
+    return await FinanceReportService(pool).get(period)
 
 
 @router.get("/users/{tg_id}/events", response_model=List[AdminUserEvent])

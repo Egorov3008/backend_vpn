@@ -20,6 +20,7 @@ import base64
 import json
 import time
 import uuid
+from datetime import datetime
 from typing import Any, Optional
 
 import httpx
@@ -49,6 +50,8 @@ class State:
         self.flood_once: dict[int, int] = {}  # chat_id -> retry_after
         # ЮKassa
         self.payments: dict[str, dict] = {}
+        # Возвраты (GET /v3/refunds и финансовая синхронизация backend'а)
+        self.refunds: dict[str, dict] = {}
         # Адрес webhook, как в настройках магазина ЮKassa (в запросе на создание
         # платежа его нет: SDK такое поле не передаёт)
         self.webhook_url: Optional[str] = None
@@ -94,6 +97,7 @@ async def ctl_state() -> dict:
         "sent": S.sent,
         "callback_answers": S.callback_answers,
         "payments": S.payments,
+        "refunds": S.refunds,
         "yk_requests": S.yk_requests,
         "clients": S.clients,
         "inbounds": list(S.inbounds),
@@ -220,6 +224,9 @@ async def ctl_yk_status(payment_id: str, request: Request) -> dict:
     status = (await request.json())["status"]
     payment["status"] = status
     payment["paid"] = status == "succeeded"
+    if status == "succeeded" and not payment.get("captured_at"):
+        # Как у ЮKassa: подтверждённый платёж имеет момент подтверждения.
+        payment["captured_at"] = _iso()
     return _public_payment(payment)
 
 
@@ -235,6 +242,79 @@ async def ctl_yk_succeed(payment_id: str) -> dict:
     """Счёт оплачен: статус succeeded + webhook в backend, как у ЮKassa."""
     status, body = await _succeed_and_notify(payment_id)
     return {"webhook_status": status, "webhook_body": body}
+
+
+@app.post("/_ctl/yk/{payment_id}/financials")
+async def ctl_yk_financials(payment_id: str, request: Request) -> dict:
+    """Финансовые поля платежа, как их отдаёт ЮKassa: {income_amount, refunded_amount, payment_method}."""
+    payment = S.payments.get(payment_id)
+    if not payment:
+        raise HTTPException(404, "payment not found")
+    body = await request.json()
+    if "income_amount" in body:
+        payment["income_amount"] = _money(body["income_amount"])
+    if "refunded_amount" in body:
+        payment["refunded_amount"] = _money(body["refunded_amount"])
+    if "payment_method" in body:
+        payment["payment_method"] = {"type": body["payment_method"], "id": f"pm-{payment_id}", "saved": False}
+    return _public_payment(payment)
+
+
+@app.post("/_ctl/yk/refunds")
+async def ctl_yk_refund(request: Request) -> dict:
+    """Создать возврат: {payment_id, amount, status?, created_at?, cancellation_reason?}."""
+    body = await request.json()
+    payment_id = body["payment_id"]
+    if payment_id not in S.payments:
+        raise HTTPException(404, "payment not found")
+    refund_id = f"e2e-r-{uuid.uuid4()}"
+    refund: dict[str, Any] = {
+        "id": refund_id,
+        "payment_id": payment_id,
+        "status": body.get("status", "succeeded"),
+        "amount": _money(body["amount"]),
+        "created_at": body.get("created_at") or _iso(),
+    }
+    if body.get("cancellation_reason"):
+        refund["cancellation_details"] = {"party": "merchant", "reason": body["cancellation_reason"]}
+    S.refunds[refund_id] = refund
+    return refund
+
+
+@app.post("/_ctl/yk/refunds/{refund_id}/status")
+async def ctl_yk_refund_status(refund_id: str, request: Request) -> dict:
+    """Сменить статус возврата: {status}. ЮKassa так делает при pending → succeeded."""
+    refund = S.refunds.get(refund_id)
+    if not refund:
+        raise HTTPException(404, "refund not found")
+    refund["status"] = (await request.json())["status"]
+    return refund
+
+
+@app.post("/_ctl/yk/payments")
+async def ctl_yk_create_payment(request: Request) -> dict:
+    """Платёж магазина без локальной строки (для проверки фильтра синхронизации).
+
+    Тело: {id?, status?, amount?, income_amount?, payment_method?, captured_at?, created_at?}.
+    """
+    body = await request.json()
+    payment_id = body.get("id") or f"e2e-{uuid.uuid4()}"
+    now = _iso()
+    payment: dict[str, Any] = {
+        "id": payment_id,
+        "status": body.get("status", "succeeded"),
+        "paid": True,
+        "amount": _money(body.get("amount", 100.0)),
+        "refunded_amount": _money(body.get("refunded_amount", 0)),
+        "created_at": body.get("created_at") or now,
+        "captured_at": body.get("captured_at") or now,
+    }
+    if "income_amount" in body:
+        payment["income_amount"] = _money(body["income_amount"])
+    if "payment_method" in body:
+        payment["payment_method"] = {"type": body["payment_method"], "id": f"pm-{payment_id}", "saved": False}
+    S.payments[payment_id] = payment
+    return _public_payment(payment)
 
 
 async def _succeed_and_notify(payment_id: str) -> tuple[int, Any]:
@@ -377,6 +457,100 @@ def _iso() -> str:
 
 def _public_payment(p: dict) -> dict:
     return {k: v for k, v in p.items() if not k.startswith("_")}
+
+
+def _money(value: Any) -> dict:
+    """Amount в формате ЮKassa: {"value": "199.00", "currency": "RUB"}."""
+    return {"value": f"{float(value):.2f}", "currency": "RUB"}
+
+
+def _parse_iso(raw: Optional[str]) -> Optional[float]:
+    """ISO 8601 → timestamp; None для пустой или нераспознанной строки."""
+    if not raw:
+        return None
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def _page(items: list[dict], limit: int, cursor: Optional[str]) -> dict:
+    """Фрагмент списка ЮKassa: cursor — смещение в уже отфильтрованном списке."""
+    offset = int(cursor) if cursor and str(cursor).isdigit() else 0
+    result: dict[str, Any] = {"type": "list", "items": items[offset:offset + limit]}
+    if offset + limit < len(items):
+        result["next_cursor"] = str(offset + limit)
+    return result
+
+
+def _yk_authorized(request: Request) -> bool:
+    return request.headers.get("authorization", "").startswith("Basic ")
+
+
+@app.get("/v3/payments")
+async def yk_list_payments(request: Request):
+    """Список платежей с фильтрами captured_at.* и status (для финансовой синхронизации)."""
+    if not _yk_authorized(request):
+        return JSONResponse({"type": "error", "code": "invalid_credentials"}, status_code=401)
+    params = request.query_params
+    gte = _parse_iso(params.get("captured_at.gte"))
+    lt = _parse_iso(params.get("captured_at.lt"))
+    status = params.get("status")
+    items: list[dict] = []
+    for payment in S.payments.values():
+        if status and payment.get("status") != status:
+            continue
+        captured = _parse_iso(payment.get("captured_at"))
+        if (gte is not None or lt is not None) and captured is None:
+            continue
+        if gte is not None and captured < gte:
+            continue
+        if lt is not None and captured >= lt:
+            continue
+        items.append(_public_payment(payment))
+    items.sort(key=lambda p: _parse_iso(p.get("created_at")) or 0, reverse=True)
+    limit = min(int(params.get("limit") or 100), 100)
+    return _page(items, limit, params.get("cursor"))
+
+
+@app.get("/v3/refunds")
+async def yk_list_refunds(request: Request):
+    """Список возвратов с фильтрами created_at.*, payment_id и status."""
+    if not _yk_authorized(request):
+        return JSONResponse({"type": "error", "code": "invalid_credentials"}, status_code=401)
+    params = request.query_params
+    gte = _parse_iso(params.get("created_at.gte"))
+    lt = _parse_iso(params.get("created_at.lt"))
+    payment_id = params.get("payment_id")
+    status = params.get("status")
+    items: list[dict] = []
+    for refund in S.refunds.values():
+        if payment_id and refund.get("payment_id") != payment_id:
+            continue
+        if status and refund.get("status") != status:
+            continue
+        created = _parse_iso(refund.get("created_at"))
+        if (gte is not None or lt is not None) and created is None:
+            continue
+        if gte is not None and created < gte:
+            continue
+        if lt is not None and created >= lt:
+            continue
+        items.append(dict(refund))
+    items.sort(key=lambda r: _parse_iso(r.get("created_at")) or 0, reverse=True)
+    limit = min(int(params.get("limit") or 100), 100)
+    return _page(items, limit, params.get("cursor"))
+
+
+@app.get("/v3/refunds/{refund_id}")
+async def yk_get_refund(refund_id: str, request: Request):
+    """Один возврат по id — используется для обновления «открытых» возвратов."""
+    if not _yk_authorized(request):
+        return JSONResponse({"type": "error", "code": "invalid_credentials"}, status_code=401)
+    refund = S.refunds.get(refund_id)
+    if not refund:
+        return JSONResponse({"type": "error", "code": "not_found"}, status_code=404)
+    return dict(refund)
 
 
 @app.post("/v3/payments")

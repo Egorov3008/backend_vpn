@@ -166,6 +166,10 @@ class InboundSyncJobs:
         await self.shutdown()
         self._jobs.clear()
 
+    def running_job_id(self) -> Optional[str]:
+        """id идущей задачи или ``None``."""
+        return self._running_job_id()
+
     def _running_job_id(self) -> Optional[str]:
         for job_id, state in self._jobs.items():
             if state.status == "running":
@@ -173,8 +177,14 @@ class InboundSyncJobs:
         return None
 
     def _prune(self) -> None:
+        # Только задачи, чья корутина уже вернулась: иначе можно выкинуть job,
+        # которая ещё пишет аудит в своём finally.
         finished = [
-            job_id for job_id, state in self._jobs.items() if state.status != "running"
+            job_id
+            for job_id, state in self._jobs.items()
+            if state.status != "running"
+            and (task := self._tasks.get(job_id)) is not None
+            and task.done()
         ]
         for job_id in finished[: max(0, len(finished) - _KEEP_FINISHED)]:
             self._jobs.pop(job_id, None)

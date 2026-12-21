@@ -10,7 +10,10 @@ from models import Key, Tariff
 from services.cache.key_manager import CacheKeyManager
 from services.cache.service import CacheService
 from services.core.data.service import ServiceDataModel
-from services.core.keys.utils.inbounds import approved_inbound_ids
+from services.core.keys.utils.inbounds import (
+    approved_inbound_ids,
+    panel_present_inbound_ids,
+)
 
 
 async def upgrade_landing_key(
@@ -32,15 +35,28 @@ async def upgrade_landing_key(
     в ключ, чтобы уникальный индекс keys.payment_id и предохранитель в creation_service
     покрывали и апгрейд, а не только новый ключ.
     """
-    target_inbounds = await approved_inbound_ids(cache)
+    # В target — только inbound'ы, реально существующие в панели: утверждённый
+    # inbound, удалённый из 3x-UI, заставил бы set_inbounds провалиться, и
+    # платный claim с лендинга отвечал бы 500, пока админ не отзовёт строку.
+    target_inbounds = await panel_present_inbound_ids(xui_session, cache)
+    if target_inbounds is None:
+        # Панель недоступна: взять набор неоткуда, кроме утверждённого списка
+        # (set_inbounds всё равно не пройдёт, пока панель лежит).
+        target_inbounds = await approved_inbound_ids(cache)
+        logger.warning(
+            "upgrade_landing_key: панель недоступна, берём утверждённый набор",
+            extra={"email": key.email},
+        )
     # Пустой target в set_inbounds отсоединил бы клиента от всех inbound'ов.
     if not target_inbounds:
         logger.error(
-            "upgrade_landing_key: нет утверждённых inbound'ов",
+            "upgrade_landing_key: нет inbound'ов для переноса",
             extra={"email": key.email},
         )
         return None
-    if not await xui_session.set_inbounds(key.email, target_inbounds):
+    if not await xui_session.set_inbounds(
+        key.email, target_inbounds, verify=True
+    ):
         logger.error("upgrade_landing_key: set_inbounds провален", extra={"email": key.email})
         return None
 

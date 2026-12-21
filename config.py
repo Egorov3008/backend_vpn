@@ -153,6 +153,13 @@ class Settings(BaseSettings):
     daily_payments_report_enabled: bool = Field(default=True, alias="DAILY_PAYMENTS_REPORT_ENABLED")
     daily_payments_report_hour: int = Field(default=18, ge=0, le=23, alias="DAILY_PAYMENTS_REPORT_HOUR")
     daily_payments_report_tz: str = Field(default="Europe/Moscow", alias="DAILY_PAYMENTS_REPORT_TZ")
+    # Синхронизация финансовых полей из ЮKassa (services/finance/sync.py): комиссия,
+    # чистое зачисление, способ оплаты и возвраты в payment_financials/refunds.
+    # Каждый запуск перечитывает окно now - lookback..now; идемпотентно (upsert).
+    finance_sync_enabled: bool = Field(default=True, alias="FINANCE_SYNC_ENABLED")
+    finance_sync_lookback_days: int = Field(default=7, ge=1, le=365, alias="FINANCE_SYNC_LOOKBACK_DAYS")
+    finance_sync_hour: int = Field(default=4, ge=0, le=23, alias="FINANCE_SYNC_HOUR")
+    finance_sync_tz: str = Field(default="Europe/Moscow", alias="FINANCE_SYNC_TZ")
     # Сообщение админам из ADMIN_ID о каждой успешной оплате (услуга + сумма).
     admin_payment_notify_enabled: bool = Field(default=True, alias="ADMIN_PAYMENT_NOTIFY_ENABLED")
 
@@ -200,16 +207,16 @@ class Settings(BaseSettings):
                 ip_network(cidr, strict=False)  # ValueError на опечатке — падаем при старте
         return value
 
-    @field_validator("daily_payments_report_tz")
+    @field_validator("daily_payments_report_tz", "finance_sync_tz")
     @classmethod
-    def _validate_report_tz(cls, value: str) -> str:
+    def _validate_report_tz(cls, value: str, info) -> str:
         # Неверная зона иначе роняет create_scheduler и весь старт приложения
         from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
         try:
             ZoneInfo(value)
         except (ZoneInfoNotFoundError, ValueError) as e:
-            raise ValueError(f"DAILY_PAYMENTS_REPORT_TZ: неизвестная часовая зона {value!r}") from e
+            raise ValueError(f"{info.field_name.upper()}: неизвестная часовая зона {value!r}") from e
         return value
 
 

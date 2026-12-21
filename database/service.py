@@ -279,15 +279,24 @@ class ApprovedInboundRepository(BaseRepository[ApprovedInbound]):
         return self.model(**self._adapt(record)), False
 
     async def remove_if_not_last(self, pool, inbound_id: int) -> bool:
-        """Удалить inbound, только если в наборе останется хотя бы один."""
-        query = """
-            DELETE FROM approved_inbounds
-            WHERE inbound_id = $1
-              AND (SELECT COUNT(*) FROM approved_inbounds) > 1
-            RETURNING inbound_id
+        """Удалить inbound, только если в наборе останется хотя бы один.
+
+        ``FOR UPDATE`` сериализует конкурентные отзывы. Без него два DELETE под
+        READ COMMITTED оба увидели бы ``COUNT(*) > 1`` и опустошили набор, а
+        пустой набор отключает создание ключей.
         """
         async with await self._acquire(pool) as conn:
-            return await conn.fetchval(query, inbound_id) is not None
+            async with conn.transaction():
+                rows = await conn.fetch(
+                    "SELECT inbound_id FROM approved_inbounds"
+                    " ORDER BY inbound_id FOR UPDATE"
+                )
+                if len(rows) <= 1:
+                    return False
+                result = await conn.execute(
+                    "DELETE FROM approved_inbounds WHERE inbound_id = $1", inbound_id
+                )
+                return "DELETE 1" in result
 
 
 class DataService:

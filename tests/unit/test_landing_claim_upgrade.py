@@ -11,6 +11,7 @@ APPROVED_ROWS = [
     SimpleNamespace(inbound_id=i, sort_order=n)
     for n, i in enumerate(APPROVED_INBOUND_IDS)
 ]
+PANEL_INBOUNDS = [{"id": i} for i in APPROVED_INBOUND_IDS]
 
 
 def _key(expiry_time=1000, converted_tg_id=None, tg_id=-1):
@@ -34,6 +35,7 @@ def _tariff():
 async def test_upgrade_success_updates_key_and_persists():
     key = _key(converted_tg_id=42, tg_id=-1)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=True)
 
@@ -57,7 +59,9 @@ async def test_upgrade_success_updates_key_and_persists():
     )
 
     assert result is key
-    xui.set_inbounds.assert_awaited_once_with(key.email, APPROVED_INBOUND_IDS)
+    xui.set_inbounds.assert_awaited_once_with(
+        key.email, APPROVED_INBOUND_IDS, verify=True
+    )
     xui.extend_client_key.assert_awaited_once()
     assert key.expiry_time == 8000
     assert key.tariff_id == tariff.id
@@ -78,6 +82,7 @@ async def test_upgrade_success_updates_key_and_persists():
 async def test_upgrade_no_transfer_tg_keeps_original_tg_id():
     key = _key(converted_tg_id=42, tg_id=-1)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=True)
 
@@ -103,10 +108,80 @@ async def test_upgrade_no_transfer_tg_keeps_original_tg_id():
 
 
 @pytest.mark.asyncio
-async def test_upgrade_without_approved_inbounds_returns_none_without_panel_calls():
-    """Пустой утверждённый набор: панель и БД не трогаем (иначе detach всех inbound'ов)."""
+async def test_upgrade_skips_approved_inbound_missing_on_panel():
+    """Удалённый из панели утверждённый inbound не должен ломать апгрейд."""
+    key = _key(converted_tg_id=42, tg_id=-1)
+    xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=[{"id": 11}])
+    xui.set_inbounds = AsyncMock(return_value=True)
+    xui.extend_client_key = AsyncMock(return_value=True)
+
+    model_data = MagicMock()
+    model_data.keys.update = AsyncMock()
+    cache = MagicMock()
+    cache.keys.set = AsyncMock()
+    cache.approved_inbounds.all = AsyncMock(
+        return_value=[
+            SimpleNamespace(inbound_id=11, sort_order=0),
+            SimpleNamespace(inbound_id=77, sort_order=1),
+        ]
+    )
+
+    result = await upgrade_landing_key(
+        xui_session=xui,
+        model_data=model_data,
+        cache=cache,
+        pool=MagicMock(),
+        key=key,
+        tariff=_tariff(),
+        new_expiry=8000,
+        transfer_tg=True,
+    )
+
+    assert result is key
+    xui.set_inbounds.assert_awaited_once_with(key.email, [11], verify=True)
+
+
+@pytest.mark.asyncio
+async def test_upgrade_uses_approved_set_when_panel_is_down():
+    """Панель недоступна — берём утверждённый набор (set_inbounds всё равно
+    вернёт False, пока панель лежит)."""
+    key = _key(converted_tg_id=42, tg_id=-1)
+    xui = MagicMock()
+    xui.get_inbounds = AsyncMock(side_effect=RuntimeError("panel is down"))
+    xui.set_inbounds = AsyncMock(return_value=True)
+    xui.extend_client_key = AsyncMock(return_value=True)
+
+    model_data = MagicMock()
+    model_data.keys.update = AsyncMock()
+    cache = MagicMock()
+    cache.keys.set = AsyncMock()
+    cache.approved_inbounds.all = AsyncMock(return_value=APPROVED_ROWS)
+
+    result = await upgrade_landing_key(
+        xui_session=xui,
+        model_data=model_data,
+        cache=cache,
+        pool=MagicMock(),
+        key=key,
+        tariff=_tariff(),
+        new_expiry=8000,
+        transfer_tg=True,
+    )
+
+    assert result is key
+    xui.set_inbounds.assert_awaited_once_with(
+        key.email, APPROVED_INBOUND_IDS, verify=True
+    )
+
+
+@pytest.mark.asyncio
+async def test_upgrade_without_approved_inbounds_returns_none_without_set_inbounds():
+    """Пустой утверждённый набор: набор клиента не трогаем (иначе detach всех
+    inbound'ов). Панель при этом читается, а set_inbounds/БД — нет."""
     key = _key(expiry_time=1000, converted_tg_id=42)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=True)
 
@@ -139,6 +214,7 @@ async def test_upgrade_without_approved_inbounds_returns_none_without_panel_call
 async def test_upgrade_set_inbounds_failure_returns_none_and_preserves_expiry():
     key = _key(expiry_time=1000, converted_tg_id=42)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=False)
     xui.extend_client_key = AsyncMock(return_value=True)
 
@@ -171,6 +247,7 @@ async def test_upgrade_set_inbounds_failure_returns_none_and_preserves_expiry():
 async def test_upgrade_extend_client_key_failure_restores_expiry():
     key = _key(expiry_time=1000, converted_tg_id=42)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=False)
 
@@ -202,6 +279,7 @@ async def test_upgrade_extend_client_key_failure_restores_expiry():
 async def test_upgrade_no_converted_tg_id_does_not_transfer():
     key = _key(converted_tg_id=None, tg_id=-1)
     xui = MagicMock()
+    xui.get_inbounds = AsyncMock(return_value=PANEL_INBOUNDS)
     xui.set_inbounds = AsyncMock(return_value=True)
     xui.extend_client_key = AsyncMock(return_value=True)
 

@@ -125,6 +125,56 @@ async def test_prune_keeps_only_last_finished_jobs():
 
 
 @pytest.mark.asyncio
+async def test_prune_keeps_job_whose_coroutine_has_not_returned():
+    """Статус done выставлен, но корутина ещё не вернулась (её finally пишет
+    аудит) — вычищать такую задачу нельзя, иначе job_id пропадёт из реестра."""
+    from services.core.panel.sync_jobs import InboundSyncJobState
+
+    async def sync(xui, email, target, *, verify=True):
+        return None
+
+    jobs = InboundSyncJobs(sync_one=sync)
+    release = asyncio.Event()
+
+    async def not_returned_yet():
+        await release.wait()
+
+    finishing_task = asyncio.create_task(not_returned_yet())
+    jobs._jobs["finishing"] = InboundSyncJobState(
+        job_id="finishing",
+        target_inbound_ids=[11],
+        admin_tg_id=None,
+        total_clients=0,
+        status="done",
+    )
+    jobs._tasks["finishing"] = finishing_task
+
+    for n in range(21):
+        done_task = asyncio.create_task(asyncio.sleep(0))
+        await done_task
+        job_id = f"done-{n}"
+        jobs._jobs[job_id] = InboundSyncJobState(
+            job_id=job_id,
+            target_inbound_ids=[11],
+            admin_tg_id=None,
+            total_clients=0,
+            status="done",
+        )
+        jobs._tasks[job_id] = done_task
+
+    fresh, _ = jobs.start(["a@x"], [11])
+
+    assert await jobs.get("finishing") is not None
+    # Самая старая действительно завершённая задача вычищена.
+    assert await jobs.get("done-0") is None
+    assert await jobs.get("done-20") is not None
+
+    release.set()
+    await finishing_task
+    await _wait_done(jobs, fresh)
+
+
+@pytest.mark.asyncio
 async def test_target_snapshot_survives_changes():
     seen: list[list[int]] = []
 
